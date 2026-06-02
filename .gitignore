@@ -1,0 +1,12 @@
+# IDE configuration
+.idea/
+
+# macOS system files
+.DS_Store
+
+# Logs
+*.log
+
+# Temporary files
+*.tmp
+*~

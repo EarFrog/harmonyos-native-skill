@@ -1,0 +1,4 @@
+interface:
+  display_name: "HarmonyOS Native"
+  short_description: "HarmonyOS NDK、NAPI 与 C/C++ 开发助手"
+  default_prompt: "Use $harmonyos-native-skill to implement or debug HarmonyOS Native NDK/NAPI code."
