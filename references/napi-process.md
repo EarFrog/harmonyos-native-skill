@@ -1,141 +1,160 @@
-# NAPI 开发流程
+# Node-API 模块与契约
 
-## 典型目录
+## 目录
 
-Native C++ 模板通常会生成以下关键文件：
+- [先识别真实形态](#先识别真实形态)
+- [模块命名链](#模块命名链)
+- [注册方式](#注册方式)
+- [参数解析](#参数解析)
+- [导出与声明](#导出与声明)
+- [审计清单](#审计清单)
 
-```text
-entry/
-├── build-profile.json5
-└── src/main/
-    ├── cpp/
-    │   ├── CMakeLists.txt
-    │   ├── napi_init.cpp
-    │   └── types/
-    │       └── libentry/
-    │           ├── index.d.ts
-    │           └── oh-package.json5
-    └── ets/
-```
+## 先识别真实形态
 
-不同模块名下 `libentry` 可能是 `lib<target>`。先确认现有工程实际名称，不要按示例硬编码。
+常见模板把声明放在 `src/main/cpp/types/lib<target>/index.d.ts`，但这不是唯一结构。真实工程可能：
 
-## 添加一个 Native 接口
+- 使用名为 `lib<target>.so` 的 types package。
+- 在唯一 ArkTS bridge 中导入 `.so`，再用本地 interface 描述 Native 模块。
+- 由生成器产生注册表或声明。
+- 由 HAR/HSP 门面对外隐藏原始 `.so`。
 
-1. 在 C++ 中实现 `static napi_value Xxx(napi_env env, napi_callback_info info)`。
-2. 在 callback 中解析参数、校验类型、调用业务 C/C++ 函数、构造返回值。
-3. 在 `Init(napi_env env, napi_value exports)` 的 `napi_property_descriptor` 中注册导出名。
-4. 在 `types/lib*/index.d.ts` 中声明同名 ArkTS 接口。
-5. 在 `types/lib*/oh-package.json5` 中确认 `"name": "lib<target>.so"` 和 `"types": "./index.d.ts"` 正确。
-6. 如果新增源文件或依赖库，更新 `CMakeLists.txt` 并至少链接 `libace_napi.z.so`。
-7. 在 ArkTS 中从 `lib*.so` 导入并调用。
-8. 运行 `hvigorw assembleHap` 或项目既有构建命令验证。
+先沿 `.so` import 找到调用者，再反向确认 CMake target、注册入口和声明来源。不要仅凭目录名判断契约完整。
 
-官方交互流程分为两段：ArkTS import 阶段加载 `.so` 并触发模块注册，把方法挂到 `exports`；ArkTS 调用阶段根据 `exports` 映射进入 C/C++ callback。
+## 模块命名链
 
-## 模块注册
+分别核对以下名字，不要粗暴要求字符串全部相同：
 
-常见注册结构：
+1. CMake target `foo` 通常生成 `libfoo.so`。
+2. ArkTS import 使用完整库名，例如 `libfoo.so`。
+3. `NAPI_MODULE(foo, Init)` 的 token 会变成注册名 `foo`。
+4. 显式 `napi_module` 使用 `.nm_modname = "foo"`。
+5. `types/libfoo/oh-package.json5` 若存在，通常声明 `"name": "libfoo.so"`。
+
+若工程的 loader、别名或打包规则改变了默认关系，以构建产物和匹配版本官方规则为准，并把差异写进契约矩阵。
+
+## 注册方式
+
+一个模块只保留一种注册入口。
+
+### 宏注册
 
 ```cpp
-static napi_value Init(napi_env env, napi_value exports)
+namespace {
+napi_value Init(napi_env env, napi_value exports)
 {
-    napi_property_descriptor desc[] = {
-        {"add", nullptr, Add, nullptr, nullptr, nullptr, napi_default, nullptr},
+    napi_property_descriptor properties[] = {
+        {"ping", nullptr, Ping, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
-    napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
+    if (napi_define_properties(
+            env, exports, sizeof(properties) / sizeof(properties[0]), properties) != napi_ok) {
+        napi_throw_error(env, nullptr, "failed to register native exports");
+        return nullptr;
+    }
     return exports;
 }
+}
 
-static napi_module demoModule = {
+NAPI_MODULE(foo, Init)
+```
+
+### 显式注册
+
+```cpp
+static napi_module module = {
     .nm_version = 1,
     .nm_flags = 0,
     .nm_filename = nullptr,
     .nm_register_func = Init,
-    .nm_modname = "entry",
+    .nm_modname = "foo",
     .nm_priv = nullptr,
     .reserved = {0},
 };
 
-extern "C" __attribute__((constructor)) void RegisterDemoModule()
+extern "C" __attribute__((constructor)) void RegisterFoo()
 {
-    napi_module_register(&demoModule);
+    napi_module_register(&module);
 }
 ```
 
-注意：
+`NAPI_MODULE` 已经展开为模块结构、constructor 和 `napi_module_register`；不要再为同一库重复写显式注册。
 
-- `nm_modname` 应与工程现有 Native 模块命名保持一致。
-- `Init` 中只做导出绑定和轻量初始化，不做耗时任务、线程启动或复杂业务。
-- 注册表中的导出名要与 `index.d.ts` 和 ArkTS 调用一致。
-- 如果工程模板已经生成注册代码，优先在原有 `Init` 和 `napi_property_descriptor` 中补导出，不重复注册第二套模块。
+## 参数解析
 
-## 参数解析模板
+固定参数接口使用固定容量数组：
 
 ```cpp
-static bool ThrowIfNapiFailed(napi_env env, napi_status status, const char *message)
-{
-    if (status == napi_ok) {
-        return false;
-    }
-    napi_throw_error(env, nullptr, message);
-    return true;
-}
-
-static napi_value Add(napi_env env, napi_callback_info info)
+bool ReadTwoNumbers(
+    napi_env env,
+    napi_callback_info info,
+    double& left,
+    double& right)
 {
     size_t argc = 2;
-    napi_value argv[2] = {nullptr};
-    if (ThrowIfNapiFailed(env, napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr),
-        "failed to read arguments")) {
-        return nullptr;
+    napi_value argv[2] = {nullptr, nullptr};
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok) {
+        napi_throw_error(env, nullptr, "failed to read arguments");
+        return false;
     }
-
     if (argc < 2) {
-        napi_throw_type_error(env, nullptr, "add requires two numbers");
-        return nullptr;
+        napi_throw_type_error(env, nullptr, "two numbers are required");
+        return false;
     }
 
-    double left = 0;
-    double right = 0;
-    if (ThrowIfNapiFailed(env, napi_get_value_double(env, argv[0], &left), "left must be a number") ||
-        ThrowIfNapiFailed(env, napi_get_value_double(env, argv[1], &right), "right must be a number")) {
-        return nullptr;
+    napi_valuetype leftType = napi_undefined;
+    napi_valuetype rightType = napi_undefined;
+    if (napi_typeof(env, argv[0], &leftType) != napi_ok ||
+        napi_typeof(env, argv[1], &rightType) != napi_ok ||
+        leftType != napi_number || rightType != napi_number) {
+        napi_throw_type_error(env, nullptr, "arguments must be numbers");
+        return false;
     }
-
-    napi_value result = nullptr;
-    if (ThrowIfNapiFailed(env, napi_create_double(env, left + right, &result), "failed to create result")) {
-        return nullptr;
+    if (napi_get_value_double(env, argv[0], &left) != napi_ok ||
+        napi_get_value_double(env, argv[1], &right) != napi_ok ||
+        !std::isfinite(left) || !std::isfinite(right)) {
+        napi_throw_range_error(env, nullptr, "arguments must be finite");
+        return false;
     }
-    return result;
+    return true;
 }
 ```
 
 规则：
 
-- `argc` 必须初始化；`argv` 的实际长度必须大于等于传给 `napi_get_cb_info` 的 `argc`。
-- 参数个数可变时，先用 `argv=nullptr` 调一次 `napi_get_cb_info` 获取真实数量，再分配数组。
-- 只有 Node-API 返回 `napi_ok` 时才能继续使用输出参数；失败后应抛异常、返回 `nullptr` 或走项目统一错误处理。
+- `argc` 表示 `argv` 容量，必须初始化；数组容量不得小于它。
+- 对固定 arity，不需要为“获取真实数量”做多余的两次调用。
+- 对可变 arity，只有在目标 SDK 头文件或官方文档明确支持相应两阶段用法时才采用，并给数组设置硬上限。
+- 必填参数不得用“转换失败就回退 0/空串”掩盖类型错误。
+- 对 number 同时校验 `NaN`/Infinity、整数性、范围和向目标整数类型转换是否安全。
+- 对 object 先校验 object/null，再区分必填和可选属性；属性缺失与属性类型错误不能混为一谈。
+- 抛出异常后立即停止业务逻辑，不继续读取失败调用的输出。
 
-## 声明和导入形态
+## 导出与声明
 
-官方模板常见 `index.d.ts` 写法：
+以下三处必须逐项一致：
 
-```typescript
-export const add: (left: number, right: number) => number;
-```
+1. `napi_property_descriptor` 的导出名。
+2. ArkTS 声明或本地 `NativeModule` interface。
+3. 实际门面调用的方法名、参数顺序和返回/异常语义。
 
-ArkTS 侧：
+声明形式可以是具名导出、默认 namespace 或 ArkTS 门面。选择工程既有风格，但避免以下漂移：
 
-```typescript
-import { add } from 'libentry.so';
-```
+- C++ 返回 Promise，声明仍是同步值。
+- C++ 可能 throw/reject，门面把失败静默转成正常值。
+- `number` 承载超过 JS 安全整数范围的 64 位 ID。
+- C++ 接受 ArrayBuffer，声明写成任意 Object。
+- C++ object 字段可选性与 ArkTS interface 不一致。
 
-也有项目使用默认导出 namespace。修改既有工程时保持原风格，核心要求是导出名、参数和返回值与 C++ 注册表一致。
+Native 导出多时，优先维护一份可机器审计的契约源；至少用静态脚本比较导出名。不要在 `.d.ts` 和 ArkTS 私有 interface 中长期复制两份手写签名。
 
-## 常见同步点
+## 审计清单
 
-- 新增导出函数：`napi_init.cpp`、`index.d.ts`、ArkTS import 调用方。
-- 新增业务 C++ 文件：`CMakeLists.txt` 的 `add_library` 源文件列表和 `include_directories`。
-- 新增 NDK 能力：`target_link_libraries` 添加对应 `lib*.z.so`，并包含对应头文件。
-- 改模块名：CMake target、`types/lib*/`、`oh-package.json5`、ArkTS import、模块注册名一起检查。
+- CMake target 能生成预期 `lib*.so`。
+- 模块只有一个注册入口，注册名与加载规则一致。
+- `Init` 只注册导出和做轻量初始化。
+- `napi_define_properties` 失败不会返回一个看似成功的模块。
+- 每个 callback 校验状态、数量、类型、范围和业务约束。
+- 所有输出值只在创建成功后使用。
+- 抛异常或 reject 后不再走成功路径。
+- 描述符、声明和门面没有缺失、多余或签名漂移。
+- session/handle 不用不安全的浮点整数表示。
+- 变更后验证真实 import，而不只验证 C++ 能编译。

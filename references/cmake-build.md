@@ -1,37 +1,17 @@
-# CMake 和构建配置
+# CMake、Hvigor、ABI 与三方库
 
-## CMakeLists.txt 基础形态
+## 目录
 
-```cmake
-cmake_minimum_required(VERSION 3.5.0)
-project(NativeModule)
+- [构建链](#构建链)
+- [目标级 CMake](#目标级-cmake)
+- [系统 Native 库](#系统-native-库)
+- [预编译三方库](#预编译三方库)
+- [失败策略](#失败策略)
+- [排查顺序](#排查顺序)
 
-set(NATIVERENDER_ROOT_PATH ${CMAKE_CURRENT_SOURCE_DIR})
+## 构建链
 
-if(DEFINED PACKAGE_FIND_FILE)
-    include(${PACKAGE_FIND_FILE})
-endif()
-
-include_directories(
-    ${NATIVERENDER_ROOT_PATH}
-    ${NATIVERENDER_ROOT_PATH}/include
-)
-
-add_library(entry SHARED
-    napi_init.cpp
-)
-
-target_link_libraries(entry PUBLIC
-    libace_napi.z.so
-    libhilog_ndk.z.so
-)
-```
-
-`entry` 是示例 target 名，必须以项目现有 target 为准。ArkTS import、`types/lib*/`、模块注册名通常都与此链路相关。
-
-## build-profile.json5
-
-模块级 `build-profile.json5` 通常需要包含 Native 构建入口：
+先确认模块级 `build-profile.json5`：
 
 ```json5
 {
@@ -39,79 +19,116 @@ target_link_libraries(entry PUBLIC
     "externalNativeOptions": {
       "path": "./src/main/cpp/CMakeLists.txt",
       "arguments": "",
-      "cppFlags": ""
+      "cppFlags": "",
+      "abiFilters": ["arm64-v8a"]
     }
   }
 }
 ```
 
-如果工程已经有配置，保持原结构，只补充缺失项。
+核对：
 
-## 新增 C/C++ 文件
+- path 相对模块目录是否正确。
+- `abiFilters` 是否覆盖发布设备。
+- compileSdk/compatibleSdk 与使用的 Native API 是否匹配。
+- 构建产物是否实际打进目标 HAP/HAR/HSP。
+- 仓库使用的 Hvigor/DevEco 版本和任务名；不要从别的项目复制 wrapper 命令。
 
-新增业务文件时同步更新：
+## 目标级 CMake
+
+优先写成目标级配置：
 
 ```cmake
-add_library(entry SHARED
+cmake_minimum_required(VERSION 3.5.0)
+project(foo LANGUAGES CXX)
+
+add_library(foo SHARED
     napi_init.cpp
-    math/MyMath.cpp
+    core/engine.cpp
 )
 
-include_directories(
-    ${NATIVERENDER_ROOT_PATH}
-    ${NATIVERENDER_ROOT_PATH}/include
-    ${NATIVERENDER_ROOT_PATH}/math
+target_compile_features(foo PRIVATE cxx_std_20)
+set_target_properties(foo PROPERTIES
+    CXX_EXTENSIONS OFF
+)
+
+target_include_directories(foo PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+
+target_compile_definitions(foo PRIVATE FOO_SCHEMA_VERSION=3)
+target_link_libraries(foo PRIVATE
+    libace_napi.z.so
 )
 ```
 
-优先使用目标级配置：
+避免重复设置全局标准、全局 include 和无关 flags。新增源文件时验证它确实进入 target，而不是只存在于目录中。
+
+## 系统 Native 库
+
+以匹配版本 SDK 头文件和官方参考为准。真实画布模块可能需要：
+
+| 能力 | 常见链接库 |
+| --- | --- |
+| Node-API | `libace_napi.z.so` |
+| ArkUI Native Node/NodeContent | `libace_ndk.z.so` |
+| hilog | `libhilog_ndk.z.so` |
+| Native Drawing | `libnative_drawing.so` |
+| NativeWindow | `libnative_window.so` |
+| EGL/OpenGL ES | `libEGL.so`、`libGLESv3.so` |
+| Image packer/PixelMap | `libimage_packer.so`、`libpixelmap.so` |
+
+不要仅凭头文件能找到就认为链接完整；最终以 undefined symbol、SDK API reference 和目标产物依赖为准。
+
+## 预编译三方库
+
+接入静态库的基本形态：
 
 ```cmake
-target_include_directories(entry PRIVATE
-    ${NATIVERENDER_ROOT_PATH}/include
+add_library(vendor STATIC IMPORTED)
+set_target_properties(vendor PROPERTIES
+    IMPORTED_LOCATION "${VENDOR_ROOT}/lib/libvendor.a"
+    INTERFACE_INCLUDE_DIRECTORIES "${VENDOR_ROOT}/include"
 )
+
+target_compile_definitions(foo PRIVATE VENDOR_STATIC)
+target_link_libraries(foo PRIVATE vendor z m pthread dl)
 ```
 
-如果现有项目使用全局 `include_directories`，局部修改时保持风格一致。
+逐项验证：
 
-## 链接 NDK 库
+- archive 的 CPU 架构与 `abiFilters` 一致。
+- 使用 HarmonyOS 目标 triple、兼容 API level 和兼容 libc++ 构建。
+- 静态库链接进 `.so` 时使用 PIC。
+- exceptions、RTTI、C++ 标准、visibility 和宏与调用方一致。
+- 传递依赖、库顺序和循环静态依赖正确。
+- 许可证和必须随包分发的资源完整。
+- `.pc`/导出 CMake 文件里没有构建机绝对路径；优先使用项目内可重定位路径。
 
-常见库：
+对多个 archive 组成的栈，先列完整依赖图，再决定链接顺序。不要用“不断追加库直到能链接”代替依赖分析。
 
-| 能力 | 链接库 |
-| --- | --- |
-| Node-API/NAPI | `libace_napi.z.so` |
-| hilog | `libhilog_ndk.z.so` |
-| native window | `libnative_window.so` 或文档指定库 |
-| bundle native API | `libbundle_ndk.z.so` |
+## 失败策略
 
-添加系统能力时同时检查：
+如果三方能力是产品必需功能，缺 archive/header 时使用配置期失败：
 
-- 头文件 include 路径。
-- `target_link_libraries` 是否添加对应库。
-- `module.json5` 是否需要权限或配置。
-- API level 是否支持目标接口。
+```cmake
+if(NOT EXISTS "${VENDOR_LIB}")
+    message(FATAL_ERROR "required vendor library is missing: ${VENDOR_LIB}")
+endif()
+```
 
-## 三方 C/C++ 库接入
+只有确实存在可测试的降级功能时，才用 compile definition 切换实现。降级版本必须：
 
-接入源码库：
-
-- 把源码加入 `add_library` 或独立 target。
-- 头文件放入 `target_include_directories`。
-- 明确 C/C++ 标准和编译宏。
-- 关闭不适配平台的系统调用、线程、文件路径或网络实现。
-
-接入预编译库：
-
-- 确认 ABI、架构、API level、编译器和 libc++ 兼容。
-- 使用 `add_library(xxx SHARED IMPORTED)` 或项目既有方式引入。
-- 为每个 ABI 配置正确路径。
-- 将依赖 `.so` 放到工程要求的 native libs 位置。
+- 对 ArkTS 暴露明确 capability。
+- 不生成表面成功、运行时才失败的接口。
+- 在 CI 同时覆盖 enabled/disabled 构建。
 
 ## 排查顺序
 
-1. 找不到头文件：检查 include 路径和文件大小写。
-2. 找不到符号：检查源文件是否加入 target、函数签名是否一致、库是否链接。
-3. 找不到库：检查库名、路径、ABI、是否被打包。
-4. ArkTS import 失败：检查 `.so` 名称、模块注册名、`types/lib*/oh-package.json5`。
-5. 构建脚本未生效：检查 `build-profile.json5` 的 `externalNativeOptions.path`。
+1. **配置未进入 CMake**：检查 `externalNativeOptions.path` 和构建变体。
+2. **找不到头文件**：检查 target include、大小写、生成顺序和 API level。
+3. **编译错误**：检查目标 triple、C++ 标准、宏、exceptions/RTTI。
+4. **undefined symbol**：检查源文件、函数签名、C linkage、archive 架构、依赖和顺序。
+5. **运行时找不到 `.so`**：检查 target 名、import 名、注册名、ABI 和打包产物。
+6. **dlopen 失败**：检查动态依赖、符号版本、libc++/系统 API 兼容。
+7. **仅某 ABI 失败**：逐 ABI 检查 archive 和 `abiFilters`，不要拿 arm64 成功推断其他 ABI。

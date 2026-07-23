@@ -1,104 +1,139 @@
 # ArkTS 与 Native 互操作
 
-## ArkTS 调用 Native
+## 目录
 
-Native 导出后，ArkTS 侧通常通过 `.so` 模块导入：
+- [门面边界](#门面边界)
+- [类型与数值](#类型与数值)
+- [ArrayBuffer 和二进制协议](#arraybuffer-和二进制协议)
+- [异步模型选择](#异步模型选择)
+- [回调与引用](#回调与引用)
+- [高频输入](#高频输入)
+
+## 门面边界
+
+优先让一个 ArkTS bridge 成为原始 `.so` 的唯一导入点：
 
 ```typescript
-import nativeModule from 'libentry.so'
+import nativeModule from 'libfoo.so'
 
-const result: number = nativeModule.add(1, 2)
-```
-
-对应 `index.d.ts`：
-
-```typescript
-declare namespace nativeModule {
-    function add(left: number, right: number): number
+interface FooNativeModule {
+  createSession(): number
+  appendPoints(sessionId: number, packet: ArrayBuffer, count: number): boolean
 }
 
-export default nativeModule
+const foo = nativeModule as FooNativeModule
 ```
 
-如果现有工程使用具名导出或不同声明形式，保持项目既有风格，不强行改成默认导出。
+门面负责：
 
-## 类型映射
+- 把 Native 方法转换成业务术语。
+- 统一单位、默认值、错误语义和功能探测。
+- 隐藏 `.so`、N-API 与 UI 组件之间的耦合。
+- 集中维护类型契约，避免业务层到处强制转换。
 
-常用映射：
+门面不能替代契约审计；它仍需与 C++ 导出表同步。
 
-| ArkTS | NAPI/C++ |
+## 类型与数值
+
+| ArkTS | Native 处理 |
 | --- | --- |
-| `number` | `double`、`int32_t`、`uint32_t`，按业务范围选择 |
-| `boolean` | `bool` |
-| `string` | UTF-8 字符串，读取前先取长度 |
-| `Array<T>` | JS array，逐项读取并校验 |
-| object/interface | JS object，按字段读取并校验 |
-| callback/function | `napi_ref` 或线程安全函数，注意生命周期 |
-| `Promise<T>` | `napi_create_promise` + deferred，或 async work |
-| `ArrayBuffer` | 原始字节数据，注意内存所有权 |
+| `number` | 先读 `double`，再校验有限性、整数性和目标范围 |
+| `boolean` | 校验 `napi_boolean` 后读取 |
+| `string` | 先取 UTF-8 长度，再分配 `length + 1` |
+| `Array<T>` | 校验 array、长度上限和每一项 |
+| object/interface | 区分必填/可选字段，逐字段校验 |
+| `ArrayBuffer` | 校验字节长度、布局、生命周期和所有权 |
+| callback | 同步直接调用；跨 callback 用 `napi_ref` |
+| `Promise<T>` | 建立唯一 resolve/reject/cleanup 路径 |
 
-补充规则：
+注意：
 
-- string 读取优先使用 `napi_get_value_string_utf8(env, value, nullptr, 0, &length)` 先取长度，再按 `length + 1` 分配缓冲区。
-- `Uint8Array` 不是 `ArrayBuffer`；需要 C++ 侧按 ArrayBuffer 处理时，ArkTS 侧通常传 `.buffer`，或 C++ 侧使用 typedarray 相关接口。
-- `ArrayBuffer` 底层数据的所有权必须明确；detach、external buffer、native 指针场景要写清释放方。
-- object/interface 要逐字段读取并校验类型，不要把 ArkTS `any` 直接当作可信结构。
+- JS/ArkTS number 只能精确表示安全整数范围内的整数。可能超过该范围的 64 位 ID 使用 BigInt（若目标 API 支持）、字符串或受控 handle 表，不要直接强转 double。
+- `Uint8Array`、其他 TypedArray 与 ArrayBuffer 不是可随意互换的契约。按声明接受的类型调用对应检查/读取 API，并处理 byte offset。
+- `Object` 和 `Object[]` 会丢失字段约束。跨语言对象应定义明确 interface；高频大对象优先改成稳定二进制协议。
 
-## 声明文件要求
+## ArrayBuffer 和二进制协议
 
-- `index.d.ts` 是 ArkTS 侧契约，导出函数名、参数数量、参数类型、返回类型必须与 Native 实现一致。
-- 避免使用 `any`；不确定结构时先定义 interface。
-- Native 可能抛出异常的接口，应在调用方用 `try-catch` 或 Promise `.catch()` 处理。
-- 大对象或二进制数据优先使用 `ArrayBuffer`，避免频繁字符串化和拷贝。
+协议至少写明：
 
-## C++ 调 ArkTS 回调
+- magic/schema version。
+- 每条记录的 stride 和字段顺序。
+- 数值类型、字节序、对齐和浮点约束。
+- `count` 与 `byteLength` 的关系。
+- 最大记录数、最大总字节数。
+- buffer 所有者、消费时机和可否复用。
 
-如果 Native 需要回调 ArkTS：
+例如点数据：
 
-1. callback 入参先校验是否为 function。
-2. 需要异步保存时，用 `napi_create_reference` 创建引用。
-3. 在合适生命周期用 `napi_delete_reference` 释放。
-4. 跨线程回调不要直接使用普通 `napi_value`；使用线程安全函数或切回允许的 JS 线程。
+```text
+version: 1
+endianness: little-endian
+stride: 32 bytes
+record: x:f64, y:f64, pressure:f64, timestamp:f64
+requiredBytes = count * stride
+```
 
-简化同步回调示例：
+Native 侧先做溢出安全检查：
 
 ```cpp
-static napi_value CallWithCallback(napi_env env, napi_callback_info info)
-{
-    size_t argc = 1;
-    napi_value argv[1] = {nullptr};
-    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
-
-    napi_valuetype type = napi_undefined;
-    napi_typeof(env, argv[0], &type);
-    if (type != napi_function) {
-        napi_throw_type_error(env, nullptr, "callback must be a function");
-        return nullptr;
-    }
-
-    napi_value cbArg = nullptr;
-    napi_create_string_utf8(env, "done", NAPI_AUTO_LENGTH, &cbArg);
-
-    napi_value global = nullptr;
-    napi_get_global(env, &global);
-    napi_call_function(env, global, argv[0], 1, &cbArg, nullptr);
-    return nullptr;
+if (count > kMaxPoints || count > byteLength / kStride) {
+    // reject
 }
 ```
 
-## Promise/异步接口
+用 `memcpy` 读取可能未对齐的数值，不要把任意字节地址直接 `reinterpret_cast<double*>`。
 
-耗时 Native 任务不要阻塞 UI 线程。常用做法：
+同一 ArrayBuffer 只在以下条件下可立即复用：Native callback 在返回前已经同步消费或复制内容。若工作被排入 async work、render queue 或后台线程，必须复制数据、转移所有权，或持有能保证 backing store 生命周期的正式引用模型。
 
-- ArkTS 侧使用 taskpool/Worker 包装同步 Native 计算。
-- Native 侧使用 `napi_create_async_work`，完成后 resolve/reject Promise。
-- Native 后台线程需要回调 JS 时使用线程安全函数，避免跨线程直接操作 `napi_env`。
+## 异步模型选择
 
-选择方式：
+### ArkTS taskpool 包装同步 Native
 
-- 同步接口：只用于快速、确定不会阻塞的计算或参数转换。
-- Promise：适合 ArkTS 侧自然使用 `await` 的耗时 Native 工作；创建 Promise 后必须检查 `napi_create_promise` 返回值，失败时不要使用空的 `deferred` 或 `promise`。
-- callback：需要保存回调时使用 `napi_create_reference`，完成后 `napi_delete_reference`。
-- `napi_threadsafe_function`：适合业务线程、设备回调、C/C++ 子线程向 ArkTS 投递结果；创建、acquire、call、release、finalize 的生命周期要成对设计。
+适合：
 
-`napi_create_async_work` 的 `execute` 回调在工作线程执行，不能在其中操作 JS 对象；`complete` 回调回到可与 ArkTS 交互的线程，负责构造返回值、resolve/reject 或调用 callback，并释放 async work 与引用。
+- 单次、粗粒度、无 JS 回调的 CPU/文件任务。
+- Native 函数本身可从 taskpool 线程安全调用。
+- 输入输出可跨 taskpool 边界传输。
+
+不适合：
+
+- 依赖固定 EGL/GL context 线程的渲染任务。
+- 内部依赖 UI 线程状态或 JS value 的任务。
+
+### `napi_create_async_work`
+
+适合在 Native 模块内直接返回 Promise：
+
+1. callback 中把 ArkTS 输入复制成纯 Native context。
+2. 创建 promise、resource name 和 async work。
+3. `execute` 中只访问 Native 数据，不创建/读取 JS 对象。
+4. `complete` 中检查 status，创建 JS 结果，resolve/reject。
+5. 无论创建、排队、执行还是完成失败，都只清理一次。
+
+### 专用渲染线程
+
+高频 GL 命令或持久 context 使用专用线程和队列：
+
+- context 在该线程创建、使用和销毁。
+- UI/N-API 线程只提交不可变命令或复制后的批数据。
+- 用序列号/epoch 丢弃过期 resize、replay 或 export 请求。
+- shutdown 先停止入队，再 drain/cancel，最后在线程内销毁图形资源。
+
+## 回调与引用
+
+- 同步 callback：先校验 `napi_function`，在当前 JS 线程调用。
+- 跨 callback 保存函数/对象：`napi_create_reference` 与 `napi_delete_reference` 成对。
+- Native/设备线程回调 ArkTS：使用线程安全函数或目标 SDK 明确允许的机制。
+- TSFN 队列满、closing、abort 和 finalize 都要定义数据释放责任。
+- 不把 `napi_env`、`napi_value` 或 scope 内指针塞进普通 C++ 任务后跨线程使用。
+
+## 高频输入
+
+按以下顺序优化：
+
+1. 先确认事件是否提供 coalesced/historical points，避免丢采样。
+2. 把单位转换、压力归一化和输入过滤集中在边界。
+3. 复用 DataView/ArrayBuffer，避免每点构造 object/array。
+4. 真正按批或按帧 flush；仅换成 ArrayBuffer、但每个 Move 立即 flush，通常只减少解析成本，不减少跨语言调用次数。
+5. 在 Up、Cancel、组件复用/回收、Surface 销毁和超时边界强制 flush。
+6. 同时设置“最大点数”和“最大等待时间”，在吞吐与延迟之间做设备实测。

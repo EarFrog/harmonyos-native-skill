@@ -1,91 +1,103 @@
-# Native 安全和生命周期
+# Native 安全、并发与生命周期
 
-## NAPI 状态检查
+## 目录
 
-不要忽略 `napi_status`。简单项目可用 helper：
+- [Node-API 状态与异常](#node-api-状态与异常)
+- [线程所有权](#线程所有权)
+- [锁与快照](#锁与快照)
+- [资源生命周期](#资源生命周期)
+- [异步状态机](#异步状态机)
+- [边界与持久化](#边界与持久化)
 
-```cpp
-static bool CheckNapiStatus(napi_env env, napi_status status, const char *message)
-{
-    if (status == napi_ok) {
-        return true;
-    }
-    napi_throw_error(env, nullptr, message);
-    return false;
-}
-```
+## Node-API 状态与异常
 
-使用时：
+核心规则不是机械地“每行都写一次 if”，而是：
 
-```cpp
-double value = 0;
-if (!CheckNapiStatus(env, napi_get_value_double(env, argv[0], &value), "invalid number")) {
-    return nullptr;
-}
-```
+- 任何后续会使用输出参数或依赖副作用的调用，都必须确认 `napi_ok`。
+- 把连续的创建/设置操作集中到返回 status 的 helper，可以减少遗漏。
+- 抛异常、记录 last error 或 best-effort 清理本身失败时，不得再递归进入普通成功逻辑。
+- 若环境已有 pending exception，不要再 resolve 成成功结果。
 
-常见非成功状态包括 `napi_invalid_arg`、`napi_*_expected`、`napi_pending_exception`、`napi_queue_full`、`napi_closing`、`napi_no_external_buffers_allowed`、`napi_cannot_run_js`。失败时可以用 `napi_get_last_error_info` 获取最近一次错误信息辅助日志，但不要把它当作继续执行的依据。
+必填参数解析失败时 throw/reject；可选字段只有“确实缺失”才用默认值，类型错误仍应失败。
 
-## 参数校验
+## 线程所有权
 
-每个导出接口至少校验：
+| 资源 | 所有权规则 |
+| --- | --- |
+| `napi_env` / `napi_value` | 只在所属 JS 线程和有效 scope 使用 |
+| `napi_ref` | 仍绑定 env；只解决跨 callback 生命周期，不自动解决跨线程 |
+| async work `execute` | 只操作复制后的 Native 数据 |
+| async work `complete` | 在可操作 JS 的线程创建结果和 settle Promise |
+| EGL context / GL object | 由明确的渲染线程或严格验证的 current-thread 协议拥有 |
+| ArkUI node/content | 遵守目标 API 的 UI/事件线程和注销顺序 |
+| session handle | 由 registry 管理；查找、关闭和重复销毁有明确语义 |
 
-- 参数数量是否足够。
-- 参数类型是否符合 `index.d.ts`。
-- number 是否在业务范围内。
-- string 长度是否合理。
-- object 字段是否存在、类型是否正确。
-- 指针和外部资源句柄是否为空或已释放。
+互斥锁只能阻止并发进入，不能把 JS env、ArkUI node 或 EGL context 变成“任意线程可用”。
 
-## `napi_env` 和线程
+## 锁与快照
 
-- `napi_env` 与 ArkTS/JS 线程运行时上下文绑定，禁止缓存，禁止跨线程传递，禁止跨引擎实例访问 JS 对象。
-- 后台线程要回调 JS 时，使用线程安全函数或官方允许的异步机制。
-- 不要在 `Init` 中启动长期后台线程或执行耗时初始化。
-- 不要在 Native callback 中长时间阻塞 UI 线程。
-- 排查跨 env 问题时关注日志 `param env not equal to its owner`、`owner env has been destroyed`、`current tsfn was created by dead env`。
+避免一个全局锁串行化输入、渲染、草稿 I/O 和图片编码。
 
-## 引用和内存
+推荐：
 
-- 需要保存 JS object/function 时，使用 `napi_create_reference`。
-- 引用不再需要时调用 `napi_delete_reference`。
-- 临时大量创建 `napi_value` 时，使用 `napi_open_handle_scope` / `napi_close_handle_scope` 缩短生命周期；scope 必须按打开顺序反向关闭，并在 native 方法返回前关闭。
-- 需要把 scope 内对象返回到外层时，使用 escapable handle scope，不要在普通 handle scope 关闭后继续访问其对象。
-- 使用 `napi_wrap` 绑定 Native 对象时，提供 finalize 回调释放 C++ 对象。
-- `ArrayBuffer`、external buffer、native pointer 的所有权必须明确，避免双重释放或悬空指针。
-- C 字符串读取要先获取长度，分配时预留结尾 `\0`。
+1. 短锁内校验 session/page 并复制不可变快照。
+2. 解锁后做序列化、文件写入、图片编码或大规模计算。
+3. 完成时用 version/epoch 检查结果是否仍可提交。
+4. 按 session/page/renderer 拆锁，明确锁顺序。
 
-## 异常处理
+不要：
 
-- 类型错误用 `napi_throw_type_error`。
-- 业务状态错误用 `napi_throw_error` 或返回结构化错误。
-- Promise 接口失败时 reject，不要同步 throw 后继续 resolve。
-- 抛异常后通常返回 `nullptr`，不要继续访问无效参数。
+- 持锁调用可能回调上层的代码。
+- 持锁等待另一个线程 drain。
+- 在 GL export、`glReadPixels`、压缩编码或文件系统慢路径期间阻塞触摸输入。
 
-## 线程安全函数
+## 资源生命周期
 
-- `napi_threadsafe_function` 用于从非 ArkTS 线程调用 ArkTS 函数；回调只会在创建该 TSFN 的 ArkTS 线程执行。
-- `napi_tsfn_nonblocking` 队列满时可能返回 `napi_queue_full`，调用方必须释放或重试未入队数据。
-- `napi_tsfn_blocking` 会等待队列空间，不要在可能导致死锁的线程上滥用。
-- `napi_tsfn_abort` 会关闭 TSFN；之后调用可能返回 `napi_closing`，未入队的数据不会自动处理，需避免 UAF 和泄漏。
+用 RAII 或唯一 owner 管理：
 
-## 环境清理
+- `napi_async_work`、`napi_ref`、TSFN、cleanup hook。
+- ArkUI custom event 注册、NodeContent node、XComponent surface。
+- NativeWindow、EGLDisplay/EGLSurface/EGLContext、FBO/texture/buffer/program。
+- Native Drawing bitmap/canvas/image/pen/brush/path。
+- Image packer、PixelMap、文件描述符和临时文件。
 
-- 进程或 ArkTS 环境退出前需要释放 Native 资源时，使用 `napi_add_env_cleanup_hook` 或 `napi_add_async_cleanup_hook`。
-- 同一 `arg` 不要重复绑定多个 env cleanup 回调。
-- 不再需要的 hook 要调用对应 remove 接口，避免环境退出时重复清理或访问已释放资源。
+释放函数必须：
 
-## 日志和隐私
+- 可重复调用。
+- 清空 handle，阻止释放后继续使用。
+- 覆盖组件 disappear/recycle、Surface destroy、session destroy、env cleanup 和初始化到一半失败。
+- 按依赖反向销毁；例如先停止提交，再释放 surface/context，最后清 registry。
 
-- 使用 `libhilog_ndk.z.so` 和对应 NDK hilog API。
-- 不打印 token、手机号、身份证、完整文件内容、密钥、Cookie、精确定位等敏感数据。
-- 高频循环中避免大量日志，必要时做采样或只打错误路径。
+## 异步状态机
 
-## Native 对象包装
+Promise 异步接口至少覆盖：
 
-`napi_wrap`/`napi_unwrap` 场景要注意：
+1. 参数复制失败。
+2. promise 创建失败。
+3. resource name 创建失败。
+4. async work 创建失败。
+5. queue 失败。
+6. execute 失败或取消。
+7. complete 构造结果失败。
+8. resolve/reject 失败。
+9. env 正在关闭。
 
-- 构造时分配 C++ 对象，wrap 到 JS object。
-- 每个实例方法先 unwrap 并判空。
-- finalize 中释放 C++ 对象。
-- 不要让 C++ 裸指针生命周期长于 JS wrapper，除非有明确的引用计数或所有权模型。
+每条路径保证：
+
+- Promise 只 settle 一次。
+- `napi_async_work` 只删除一次。
+- context 只释放一次。
+- 创建 work 成功但 queue 失败时仍删除 work。
+- 业务失败使用 reject 还是结构化结果保持一致；不要有时 throw、有时返回 false 而门面无法区分。
+
+异步 context 中优先保存纯 Native 数据。`complete` 会收到 env，通常无需把 env 缓存到 context。
+
+## 边界与持久化
+
+- `width * height * bytesPerPixel`、`count * stride` 等先做除法式溢出检查，再分配。
+- 对页面大小、点数、字符串、数组、递归深度、图片质量和文件大小设置上限。
+- 路径只允许业务授权的沙箱位置；不接受未经验证的任意系统路径。
+- 二进制草稿包含 magic、version、尺寸、数量和长度上限。
+- 保存使用同目录临时文件，成功后原子替换；失败清理临时文件，不破坏最后一份有效数据。
+- CPU/矢量数据作为事实源时，GPU cache 是可删除的派生数据；用内容 hash + 尺寸 + schema/version 校验，失配即丢弃重建。
+- 读取旧版本时显式迁移；不把“能读出来”视为坐标、宽度和颜色语义仍兼容。
