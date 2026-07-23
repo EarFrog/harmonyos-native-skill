@@ -12,6 +12,7 @@ description: Implement, review, optimize, and debug HarmonyOS NEXT Native/NDK C/
 3. 先画清契约和所有权，再改代码：ArkTS 导入、Native 注册、导出名、参数/返回类型、线程、资源所有者、销毁时机。
 4. 先确认活跃调用链。区分正在使用的实现、兼容回退、派生缓存、调试代码和已失活路径。
 5. 性能改动必须有基线、瓶颈证据和设备侧复测；不要直接搬用示例项目的批大小、瓦片尺寸、缓存半径或慢调用阈值。
+6. 把工程经验当作风险假设和检查项，不把任何案例结构当成目标项目必须采用的模板。
 
 ## 核心流程
 
@@ -52,16 +53,19 @@ python3 scripts/audit_harmony_native.py <project-root>
 
 ### 3. 按场景读取参考
 
+- 审查、改造或排障现有 Native 工程：先读 [engineering-lessons.md](references/engineering-lessons.md)，逐项确认高频踩坑是否命中。
 - Node-API 注册、参数和声明同步：读 [napi-process.md](references/napi-process.md)。
 - ArkTS 互操作、二进制协议、异步选择：读 [arkts-interop.md](references/arkts-interop.md)。
 - 生命周期、线程、内存和错误处理：读 [native-safety.md](references/native-safety.md)。
 - CMake、ABI、系统库和预编译库：读 [cmake-build.md](references/cmake-build.md)。
 - 画布、手写、Native Drawing、XComponent/GLES 性能：必须读 [canvas-performance.md](references/canvas-performance.md)。
 - 编译、运行、黑屏、花屏、崩溃和性能排障：读 [native-debugging.md](references/native-debugging.md)。
-- 需要来源项目的会话/页面模型、输入状态机和 CPU/GPU 协作案例：读 [lianzi-native-patterns.md](references/lianzi-native-patterns.md)。
-- 需要来源项目的 Native Drawing、瓦片、GLES 和画布性能案例：读 [lianzi-rendering-patterns.md](references/lianzi-rendering-patterns.md)。
-- 需要来源项目的草稿、派生缓存、图片导出、调度和可观测性案例：读 [lianzi-draft-export-patterns.md](references/lianzi-draft-export-patterns.md)。
+- 状态型 Native 模块、handle、事实源、输入事务和多后端协作：读 [native-architecture-patterns.md](references/native-architecture-patterns.md)。
+- Native Drawing、瓦片、GLES、增量渲染和资源复用架构：读 [rendering-architecture.md](references/rendering-architecture.md)。
+- 二进制持久化、派生缓存、图片导出、任务调度和可观测性：读 [persistence-export-scheduling.md](references/persistence-export-scheduling.md)。
 - API 行为或版本有疑问：读 [official-node-api-guide.md](references/official-node-api-guide.md)，再核对匹配版本的官方页面或本地 SDK 头文件。
+
+只读取与目标模块有关的文档。无状态、无图形或无持久化模块不要为了套用经验而引入额外层次。
 
 ### 4. 实施修改
 
@@ -69,10 +73,10 @@ python3 scripts/audit_harmony_native.py <project-root>
 - 固定参数接口同时校验 `napi_get_cb_info` 状态、实收数量、类型、有限数值、范围和业务不变量。必填参数解析失败时不要静默替换默认值。
 - 只有在返回 `napi_ok` 后才依赖 Node-API 输出参数。允许对纯清理/抛错等“无可恢复结果”的调用做集中式 best-effort，但不能继续使用失败调用的输出。
 - `napi_env`/`napi_value` 只在所属 JS 线程和有效作用域使用。异步 `execute` 只处理 Native 数据；在 `complete` 中创建 JS 值和 resolve/reject。
-- EGL/GL context 必须有明确线程所有权。互斥锁只能防并发访问，不能把 context 迁移到任意线程。
-- 高频数据使用复用缓冲区和明确的二进制协议；只有 Native 在 callback 返回前同步消费/复制时，ArkTS 才能安全复用同一 ArrayBuffer。
-- 同一笔迹只保留一个采样/笔锋语义权威。多个 renderer 消费权威结果，不各自重新采样。
-- 需要让 GPU 消费 active 状态时，按 `prepare -> 同步剩余增量 -> commit` 完成结束事务；不要先清空 active 状态再补 GPU。
+- 涉及 EGL/GL 时，为 context 定义明确线程所有权。互斥锁只能防并发访问，不能把 context 迁移到任意线程。
+- 涉及高频数据时，使用复用缓冲区和明确的二进制协议；只有 Native 在 callback 返回前同步消费/复制时，ArkTS 才能安全复用同一 ArrayBuffer。
+- 同一业务对象存在多个后端时只保留一个语义权威，其他后端消费规范化结果，不各自推导冲突状态。
+- 多个消费者需要读取活动状态时，再按需要拆成 `prepare -> 消费剩余增量 -> commit`；简单单后端调用不要机械套用。
 - Surface、session、renderer、async work、reference、文件和图形资源的释放必须幂等，并覆盖正常销毁、组件复用、取消、异常和环境退出。
 
 ### 5. 验证

@@ -4,6 +4,8 @@
 
 本 skill 不只是 API 速查表。它强调先还原项目真实调用链，再检查契约、所有权、线程与性能证据，最后实施和验证修改。
 
+核心目标是把真实工程中反复出现的问题沉淀为跨项目检查项，降低下一次开发、优化和排障时重复踩坑的概率。经验用于发现风险，不用于强迫目标项目复刻某套目录或架构。
+
 ## 核心能力
 
 - 建立 `ArkTS import → 类型声明 → Native 注册 → CMake target → 动态库` 完整链路。
@@ -27,7 +29,7 @@
 - 评估 ArrayBuffer、GPU、缓存、瓦片等“优化”是否真正降低延迟。
 - 移植或审查 Native 第三方依赖及 ABI 配置。
 
-来源项目案例只学习 `lianzi_oh/brushkit` 主链路。其他同仓库 Native 模块不作为经验来源。
+该 skill 面向任意 HarmonyOS Native 模块。仓库分析只用于提炼和验证通用模式，不构成目标项目的目录、类名、状态模型或性能参数约束。
 
 ## 快速使用
 
@@ -66,25 +68,25 @@
 仓库提供只读审计脚本：
 
 ```bash
-python3 scripts/audit_harmony_native.py <project-root>
+python3 scripts/audit_harmony_native.py /path/to/project
 ```
 
 只扫描指定模块：
 
 ```bash
-python3 scripts/audit_harmony_native.py <project-root> --module brushkit
+python3 scripts/audit_harmony_native.py /path/to/project --module your-module
 ```
 
 严格模式：
 
 ```bash
-python3 scripts/audit_harmony_native.py <project-root> --module brushkit --strict
+python3 scripts/audit_harmony_native.py /path/to/project --module your-module --strict
 ```
 
 JSON 输出：
 
 ```bash
-python3 scripts/audit_harmony_native.py <project-root> --module brushkit --json
+python3 scripts/audit_harmony_native.py /path/to/project --module your-module --json
 ```
 
 脚本检查：
@@ -108,36 +110,25 @@ python3 scripts/audit_harmony_native.py <project-root> --module brushkit --json
 
 脚本只提供静态证据，不能替代动态注册、生成代码、构建和真机验证。
 
-## brushkit 提炼出的关键模式
+## 高频工程经验
 
-### CPU 事实源，GPU 派生视图
+完整清单见 [engineering-lessons.md](references/engineering-lessons.md)。每条经验都需要先在目标仓库中找到触发信号，再决定是否采用。
 
-stroke、命令、版本和 dirty 状态属于事实模型。GLES、像素瓦片、FBO、纹理和导出 buffer 都应该能够释放并从事实模型重建。
+- 先证明代码位于活跃调用链，再从中提炼经验。
+- Node-API helper 不能吞掉参数、status 和异常。
+- ArrayBuffer 只减少对象解析时，不能宣称已经完成批处理。
+- async worker 不能携带 JS 值，也不自动拥有线程亲和资源。
+- mutex 只能互斥，不能替代 EGL/UI/设备 API 的固定线程。
+- 全局锁只保护短状态，不能包围 I/O、编码、渲染或 callback。
+- cache key 必须包含所有影响结果的字段、资源版本和算法版本。
+- 长期主数据保存业务源语义，GPU/index/thumbnail 等派生 cache 必须可重建。
+- 异步结果提交前比较 handle generation、数据 version 和 task sequence。
+- GPU、缓存、批处理和多线程都需要指标证明收益，不能根据技术名称判断。
+- 批大小、瓦片尺寸、并发数和阈值属于经验参数，必须在目标项目重新测量。
 
-### 单一采样权威
+## 通用风险边界
 
-平滑、笔锋、压力宽度、速度宽度、alpha 和尾点只由一个采样器生成。Native Drawing 和 GLES 消费同一组规范化采样点，避免 CPU/GPU 视觉漂移。
-
-### `prepare → render → commit`
-
-结束笔迹时先补齐 CPU active stroke，再让 GPU 消费剩余增量，最后提交命令并清理 active 状态。这样不会因过早 commit 丢失 GPU 尾点。
-
-### 多时间尺度画布分层
-
-- completed：稳定历史。
-- foreground：近期已提交笔迹。
-- presentation：模型已提交但稳定层尚未可见的覆盖。
-- active：当前笔或橡皮预览。
-
-配合 bounds、瓦片和 copy-on-write，只更新受影响区域，避免每次 Move 重放全部历史。
-
-### 主草稿与派生 cache 分离
-
-主草稿保存可迁移的 stroke 语义；GPU cache 只负责快速恢复。cache 签名失配、损坏或版本变化时删除并从 CPU replay。
-
-## 已识别的风险边界
-
-这些内容不能从案例原样复制：
+以下做法在任何项目中都需要证据和补强，不能仅凭“已有实现”判断正确：
 
 - ArrayBuffer 写入后每个 Move 立即 flush，减少了解析但通常没有减少调用次数。
 - 全局 mutex 只能防并发访问，不能证明 EGL context 可以跨线程使用。
@@ -159,14 +150,15 @@ harmonyos-native-skill/
 ├── references/
 │   ├── napi-process.md
 │   ├── arkts-interop.md
+│   ├── engineering-lessons.md
 │   ├── native-safety.md
 │   ├── cmake-build.md
 │   ├── canvas-performance.md
 │   ├── native-debugging.md
 │   ├── official-node-api-guide.md
-│   ├── lianzi-native-patterns.md
-│   ├── lianzi-rendering-patterns.md
-│   └── lianzi-draft-export-patterns.md
+│   ├── native-architecture-patterns.md
+│   ├── rendering-architecture.md
+│   └── persistence-export-scheduling.md
 └── scripts/
     └── audit_harmony_native.py
 ```
@@ -177,20 +169,22 @@ harmonyos-native-skill/
 | --- | --- |
 | Node-API 注册、参数、返回值和声明同步 | [napi-process.md](references/napi-process.md) |
 | ArkTS 互操作、二进制协议和 async work | [arkts-interop.md](references/arkts-interop.md) |
+| 跨项目工程经验与高频踩坑 | [engineering-lessons.md](references/engineering-lessons.md) |
 | 生命周期、线程、内存和错误处理 | [native-safety.md](references/native-safety.md) |
 | CMake、ABI、系统库和预编译依赖 | [cmake-build.md](references/cmake-build.md) |
 | 手写画布、分层、瓦片、GLES 和性能指标 | [canvas-performance.md](references/canvas-performance.md) |
 | 编译、运行、黑屏、崩溃和性能排障 | [native-debugging.md](references/native-debugging.md) |
 | 官方 Node-API 核对路径 | [official-node-api-guide.md](references/official-node-api-guide.md) |
-| brushkit 架构、输入和生命周期 | [lianzi-native-patterns.md](references/lianzi-native-patterns.md) |
-| brushkit Native Drawing、瓦片和 GLES | [lianzi-rendering-patterns.md](references/lianzi-rendering-patterns.md) |
-| brushkit 草稿、图片导出和调度 | [lianzi-draft-export-patterns.md](references/lianzi-draft-export-patterns.md) |
+| 状态型模块、handle、事实源、事务和生命周期 | [native-architecture-patterns.md](references/native-architecture-patterns.md) |
+| Native Drawing、瓦片、GLES 和渲染架构 | [rendering-architecture.md](references/rendering-architecture.md) |
+| 持久化、派生缓存、图片导出和调度 | [persistence-export-scheduling.md](references/persistence-export-scheduling.md) |
 
 ## 维护原则
 
 - `SKILL.md` 只保留核心流程和 reference 路由。
 - 详细经验放入 `references/`，避免触发 skill 后一次加载无关内容。
 - 可重复、确定性的检查放入 `scripts/`。
-- 新增案例前先证明它位于活跃调用链。
+- 引入新模式前先证明它位于活跃调用链，并把项目名、类名和经验参数去除。
 - 正面模式、项目参数、实验代码和已知风险必须分级描述。
+- 经验写成“触发信号—风险—检查—验证”，不要写成固定项目结构。
 - 修改后运行 skill 结构校验、Markdown 引用检查、脚本测试和目标模块静态审计。

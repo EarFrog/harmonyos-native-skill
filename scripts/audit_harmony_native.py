@@ -482,7 +482,7 @@ def main() -> int:
         "--module",
         action="append",
         default=[],
-        help="只扫描指定模块；可重复传入，例如 --module brushkit",
+        help="只扫描指定模块；可重复传入，例如 --module drawing",
     )
     parser.add_argument("--json", action="store_true", help="输出 JSON")
     parser.add_argument(
